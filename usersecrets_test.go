@@ -1,0 +1,454 @@
+package usersecrets_test
+
+import (
+	"context"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	laravel "go.laravel.com"
+	"go.laravel.com/config"
+	"go.laravel.com/routing"
+	"go.laravel.com/web"
+
+	"github.com/kitze/laravel-go-user-secrets"
+)
+
+const (
+	testHexKeyPrimary = "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20"
+	testHexKeyOld     = "a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebfc0"
+)
+
+// Verifies byte-for-byte HKDF-SHA256 derivation and v1.<iv>.<tag>.<ciphertext>
+// AES-256-GCM compatibility against real test vectors from laravel-rust-user-secrets
+// (src/secret_box.rs) and ZTS Node.js secret-box.ts.
+func TestMatchesRustAndZTSNodeVectorsByteForByte(t *testing.T) {
+	t.Parallel()
+
+	// Vector 1: HKDF-SHA256 derived from BETTER_AUTH_SECRET (exact vector from laravel-rust-user-secrets/src/secret_box.rs).
+	const (
+		secret             = "better-auth-test-secret-do-not-use-in-prod"
+		expectedDerivedHex = "45404c509315d3b641c1b21712b9f3fe6a2b38a1ca8530cd7db0fdba3f912325"
+		plain              = "sk-proj-zts-cross-compat-test-1234"
+		rustAndNodeSealed  = "v1.AAECAwQFBgcICQoL._-r71AtyhHhPsQaLI-ea2g.z0RjE_3kDG6t7zb2pgF5VnG7NYTOL5W2d5FVJ0Phid1N3A"
+	)
+	iv := [usersecrets.IVBytes]byte{0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11}
+
+	derived, err := usersecrets.DeriveHKDFKey(secret)
+	if err != nil {
+		t.Fatalf("DeriveHKDFKey: %v", err)
+	}
+	if got := hex.EncodeToString(derived[:]); got != expectedDerivedHex {
+		t.Fatalf("HKDF mismatch: got %s, want %s", got, expectedDerivedHex)
+	}
+
+	// Deterministic seal from Go must match Rust & Node.js byte-for-byte.
+	goSealed, err := usersecrets.SealWithIV(derived, iv, plain)
+	if err != nil {
+		t.Fatalf("SealWithIV: %v", err)
+	}
+	if goSealed != rustAndNodeSealed {
+		t.Fatalf("sealed envelope mismatch:\n got: %s\nwant: %s", goSealed, rustAndNodeSealed)
+	}
+
+	// SecretBox from HKDF secret decrypts Rust/Node sealed envelope directly.
+	boxFromHKDF, err := usersecrets.NewSecretBoxFromHKDF(secret)
+	if err != nil {
+		t.Fatalf("NewSecretBoxFromHKDF: %v", err)
+	}
+	gotPlain, err := boxFromHKDF.Decrypt(rustAndNodeSealed)
+	if err != nil {
+		t.Fatalf("Decrypt(rustAndNodeSealed): %v", err)
+	}
+	if gotPlain != plain {
+		t.Fatalf("decrypted plaintext = %q, want %q", gotPlain, plain)
+	}
+
+	// Vector 2: Raw 32-byte key vector from laravel-rust-user-secrets/src/secret_box.rs.
+	const (
+		rawKeyHex         = "0707070707070707070707070707070707070707070707070707070707070707"
+		plain2            = "sk-test-secret"
+		rustAndNodeRawVec = "v1.AAECAwQFBgcICQoL.yfmnH5JxgZUT9stnzplZlw.a-rEBHh6rWQE14buhyw"
+	)
+	decoded, err := usersecrets.DecodeConfiguredKey(rawKeyHex)
+	if err != nil {
+		t.Fatalf("DecodeConfiguredKey: %v", err)
+	}
+	for i, b := range decoded {
+		if b != 7 {
+			t.Fatalf("decoded[%d] = %d, want 7", i, b)
+		}
+	}
+	goRawSealed, err := usersecrets.SealWithIV(decoded, iv, plain2)
+	if err != nil {
+		t.Fatalf("SealWithIV raw: %v", err)
+	}
+	if goRawSealed != rustAndNodeRawVec {
+		t.Fatalf("raw sealed mismatch:\n got: %s\nwant: %s", goRawSealed, rustAndNodeRawVec)
+	}
+	rawBox := usersecrets.NewSecretBox(decoded)
+	gotPlain2, err := rawBox.Decrypt(rustAndNodeRawVec)
+	if err != nil {
+		t.Fatalf("Decrypt raw vector: %v", err)
+	}
+	if gotPlain2 != plain2 {
+		t.Fatalf("got %q, want %q", gotPlain2, plain2)
+	}
+}
+
+func TestSecretBoxRoundtripTamperMalformedAndRedaction(t *testing.T) {
+	t.Parallel()
+
+	key, err := usersecrets.DecodeConfiguredKey(testHexKeyPrimary)
+	if err != nil {
+		t.Fatalf("DecodeConfiguredKey: %v", err)
+	}
+	box := usersecrets.NewSecretBox(key)
+
+	s1, err := box.Encrypt("sk-live-secret-9999")
+	if err != nil {
+		t.Fatalf("Encrypt 1: %v", err)
+	}
+	s2, err := box.Encrypt("sk-live-secret-9999")
+	if err != nil {
+		t.Fatalf("Encrypt 2: %v", err)
+	}
+	if s1 == s2 {
+		t.Fatalf("expected distinct random IV per encryption, got identical %q", s1)
+	}
+	if !strings.HasPrefix(s1, "v1.") || len(strings.Split(s1, ".")) != 4 {
+		t.Fatalf("unexpected envelope shape: %q", s1)
+	}
+
+	plain, err := box.Decrypt(s1)
+	if err != nil || plain != "sk-live-secret-9999" {
+		t.Fatalf("Decrypt = (%q, %v), want (%q, nil)", plain, err, "sk-live-secret-9999")
+	}
+
+	// Tampered ciphertext fails authentication.
+	parts := strings.Split(s1, ".")
+	rep := "A"
+	if parts[3][0] == 'A' {
+		rep = "B"
+	}
+	parts[3] = rep + parts[3][1:]
+	if _, err := box.Decrypt(strings.Join(parts, ".")); !errors.Is(err, usersecrets.ErrAuthentication) {
+		t.Fatalf("tampered decrypt err = %v, want ErrAuthentication", err)
+	}
+
+	// Wrong key fails authentication.
+	var wrongKey [32]byte
+	for i := range wrongKey {
+		wrongKey[i] = 9
+	}
+	wrongBox := usersecrets.NewSecretBox(wrongKey)
+	if _, err := wrongBox.Decrypt(s1); !errors.Is(err, usersecrets.ErrAuthentication) {
+		t.Fatalf("wrong key decrypt err = %v, want ErrAuthentication", err)
+	}
+
+	// Malformed envelopes return ErrFormat with HTTP 422.
+	for _, bad := range []string{"", "v2.a.b.c", "v1.a.b", "v1.a.b.c.d", "v1..b.c", "v1.!!!.b.c"} {
+		_, err := box.Decrypt(bad)
+		if !errors.Is(err, usersecrets.ErrFormat) {
+			t.Fatalf("Decrypt(%q) err = %v, want ErrFormat", bad, err)
+		}
+		var uErr *usersecrets.Error
+		if !errors.As(err, &uErr) || uErr.StatusCode() != http.StatusUnprocessableEntity {
+			t.Fatalf("Decrypt(%q) status = %v, want 422", bad, err)
+		}
+	}
+
+	// Laravel base64: prefix key decoding.
+	b64Key, err := usersecrets.DecodeConfiguredKey("base64:BwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwc=")
+	if err != nil {
+		t.Fatalf("DecodeConfiguredKey base64: %v", err)
+	}
+	for i, b := range b64Key {
+		if b != 7 {
+			t.Fatalf("b64Key[%d] = %d, want 7", i, b)
+		}
+	}
+
+	// Redaction checks.
+	dec, err := box.DecryptWithStatus(s1)
+	if err != nil {
+		t.Fatalf("DecryptWithStatus: %v", err)
+	}
+	if dec.NeedsReencryption {
+		t.Fatalf("expected NeedsReencryption == false")
+	}
+	if strings.Contains(fmt.Sprint(dec), "sk-live-secret-9999") {
+		t.Fatalf("DecryptedSecret leaked plaintext in fmt.Sprint")
+	}
+	if b, _ := json.Marshal(dec); strings.Contains(string(b), "sk-live-secret-9999") {
+		t.Fatalf("DecryptedSecret leaked plaintext in JSON: %s", b)
+	}
+	if strings.Contains(fmt.Sprint(box), testHexKeyPrimary) {
+		t.Fatalf("SecretBox leaked key in fmt.Sprint")
+	}
+	cfg := usersecrets.Config{
+		EncryptionKey:    testHexKeyPrimary,
+		PreviousKeys:     []string{testHexKeyOld},
+		BetterAuthSecret: "super-secret-better-auth",
+	}
+	cfgStr := fmt.Sprint(cfg)
+	if strings.Contains(cfgStr, testHexKeyPrimary) || strings.Contains(cfgStr, "super-secret-better-auth") || !strings.Contains(cfgStr, "[REDACTED]") {
+		t.Fatalf("Config.String failed redaction: %s", cfgStr)
+	}
+
+	// Last4 and AIProviderKind helpers.
+	if got := usersecrets.Last4("sk-12345678"); got != "5678" {
+		t.Fatalf("Last4 = %q, want 5678", got)
+	}
+	if got := usersecrets.Last4("ab"); got != "ab" {
+		t.Fatalf("Last4 short = %q, want ab", got)
+	}
+	if got := usersecrets.Last4("🔑αβγδ"); got != "αβγδ" {
+		t.Fatalf("Last4 unicode = %q, want αβγδ", got)
+	}
+	if got := usersecrets.AIProviderKind(" openai "); got != "ai-provider:openai" {
+		t.Fatalf("AIProviderKind = %q", got)
+	}
+}
+
+func TestVaultOperationsRotationAndConcurrency(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+
+	// Seed a MemoryStore with a genuine Rust/ZTS ciphertext sealed under BETTER_AUTH_SECRET.
+	store := usersecrets.NewMemoryStore()
+	const rustSealed = "v1.AAECAwQFBgcICQoL._-r71AtyhHhPsQaLI-ea2g.z0RjE_3kDG6t7zb2pgF5VnG7NYTOL5W2d5FVJ0Phid1N3A"
+	if err := store.UpsertRecord(ctx, usersecrets.SecretRecord{
+		UserID:     "migrated_user",
+		Kind:       usersecrets.AIProviderKind("openai"),
+		Ciphertext: rustSealed,
+		Last4:      "1234",
+		CreatedAt:  time.Now().UTC(),
+		UpdatedAt:  time.Now().UTC(),
+	}); err != nil {
+		t.Fatalf("seed migrated_user: %v", err)
+	}
+	if err := store.UpsertRecord(ctx, usersecrets.SecretRecord{
+		UserID:     "batch_user",
+		Kind:       usersecrets.AIProviderKind("openai"),
+		Ciphertext: rustSealed,
+		Last4:      "1234",
+		CreatedAt:  time.Now().UTC(),
+		UpdatedAt:  time.Now().UTC(),
+	}); err != nil {
+		t.Fatalf("seed batch_user: %v", err)
+	}
+
+	box, err := usersecrets.NewSecretBoxFromConfig(usersecrets.Config{
+		EncryptionKey:    testHexKeyPrimary,
+		BetterAuthSecret: "better-auth-test-secret-do-not-use-in-prod",
+	}, "", nil)
+	if err != nil {
+		t.Fatalf("NewSecretBoxFromConfig: %v", err)
+	}
+	vault := usersecrets.NewVault(box, store).WithAutoRotateOnRead(true)
+
+	// Reading migrated_user decrypts the Rust/ZTS vector AND auto-rotates to primary key!
+	plain, ok, err := vault.Get(ctx, "migrated_user", usersecrets.AIProviderKind("openai"))
+	if err != nil || !ok || plain != "sk-proj-zts-cross-compat-test-1234" {
+		t.Fatalf("Get migrated_user = (%q, %t, %v)", plain, ok, err)
+	}
+	rec, ok, _ := store.GetRecord(ctx, "migrated_user", usersecrets.AIProviderKind("openai"))
+	if !ok || rec.Ciphertext == rustSealed {
+		t.Fatalf("expected auto-rotate on read to replace old ciphertext")
+	}
+	primaryKey, _ := usersecrets.DecodeConfiguredKey(testHexKeyPrimary)
+	primaryOnly := usersecrets.NewSecretBox(primaryKey)
+	if dec, err := primaryOnly.Decrypt(rec.Ciphertext); err != nil || dec != "sk-proj-zts-cross-compat-test-1234" {
+		t.Fatalf("primaryOnly decrypt after auto-rotate = (%q, %v)", dec, err)
+	}
+
+	// RotateAll rotates remaining batch_user and skips already-current migrated_user.
+	report, err := vault.RotateAll(ctx)
+	if err != nil {
+		t.Fatalf("RotateAll: %v", err)
+	}
+	if report.Scanned != 2 || report.Rotated != 1 || report.AlreadyCurrent != 1 {
+		t.Fatalf("RotateAll report = %+v, want {2, 1, 1}", report)
+	}
+
+	// Second pass is a no-op.
+	report2, err := vault.RotateAll(ctx)
+	if err != nil || report2.Rotated != 0 || report2.AlreadyCurrent != 2 {
+		t.Fatalf("second RotateAll = (%+v, %v)", report2, err)
+	}
+
+	// Upsert, list summaries with prefix filtering, JSON safety, and tenant isolation.
+	sum, err := vault.Upsert(ctx, "user_1", usersecrets.AIProviderKind("openai"), "sk-openai-test-4321")
+	if err != nil {
+		t.Fatalf("Upsert: %v", err)
+	}
+	if sum.Kind != "ai-provider:openai" || sum.Last4 != "4321" {
+		t.Fatalf("summary = %+v", sum)
+	}
+	sumJSON, _ := json.Marshal(sum)
+	if strings.Contains(string(sumJSON), "sk-openai") || strings.Contains(string(sumJSON), "ciphertext") {
+		t.Fatalf("summary JSON leaked sensitive data: %s", sumJSON)
+	}
+
+	_, _ = vault.Upsert(ctx, "user_1", usersecrets.AIProviderKind("anthropic"), "sk-ant-9876")
+	_, _ = vault.Upsert(ctx, "user_1", "webhook:stripe", "whsec_abcdef")
+	_, _ = vault.Upsert(ctx, "user_2", usersecrets.AIProviderKind("openai"), "sk-other-0000")
+
+	aiSums, err := vault.ListSummaries(ctx, "user_1", usersecrets.AIProviderKindPrefix)
+	if err != nil || len(aiSums) != 2 || aiSums[0].Kind != "ai-provider:anthropic" || aiSums[1].Kind != "ai-provider:openai" {
+		t.Fatalf("ListSummaries prefix = (%+v, %v)", aiSums, err)
+	}
+	if allSums, err := vault.ListSummaries(ctx, "user_1", ""); err != nil || len(allSums) != 3 {
+		t.Fatalf("ListSummaries all = (%+v, %v)", allSums, err)
+	}
+	if _, ok, _ := vault.Get(ctx, "user_2", "webhook:stripe"); ok {
+		t.Fatalf("tenant isolation breach: user_2 read user_1 secret")
+	}
+
+	// Delete isolation.
+	if deleted, err := vault.Delete(ctx, "user_2", "webhook:stripe"); err != nil || deleted {
+		t.Fatalf("cross-tenant delete = (%t, %v)", deleted, err)
+	}
+	if deleted, err := vault.Delete(ctx, "user_1", "webhook:stripe"); err != nil || !deleted {
+		t.Fatalf("owner delete = (%t, %v)", deleted, err)
+	}
+
+	// Concurrent reads/writes under -race.
+	var wg sync.WaitGroup
+	for i := range 20 {
+		wg.Add(1)
+		go func(n int) {
+			defer wg.Done()
+			uid := fmt.Sprintf("race_user_%d", n%4)
+			kind := fmt.Sprintf("ai-provider:p%d", n%3)
+			secretVal := fmt.Sprintf("sk-concurrent-%04d", n)
+			if _, err := vault.Upsert(ctx, uid, kind, secretVal); err != nil {
+				t.Errorf("concurrent Upsert: %v", err)
+				return
+			}
+			if _, _, err := vault.Get(ctx, uid, kind); err != nil {
+				t.Errorf("concurrent Get: %v", err)
+			}
+			if _, err := vault.ListSummaries(ctx, uid, usersecrets.AIProviderKindPrefix); err != nil {
+				t.Errorf("concurrent ListSummaries: %v", err)
+			}
+		}(i)
+	}
+	wg.Wait()
+}
+
+func TestLaravelPackageRegistrationAndHTTPRoutes(t *testing.T) {
+	t.Parallel()
+
+	env := config.NewEnv(map[string]string{
+		"APP_ENV":                "testing",
+		"APP_KEY":                "base64:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+		"SECRETS_ENCRYPTION_KEY": testHexKeyPrimary,
+		"SECRETS_PREVIOUS_KEYS":  testHexKeyOld,
+	})
+	app, err := laravel.New(laravel.Options{
+		Config: config.FromEnv(env),
+		Env:    env,
+		Packages: []laravel.Package{
+			usersecrets.New(),
+		},
+		Routes: laravel.Routes{
+			API: func(route *routing.Router, _ *config.Config) {
+				route.Post("/secrets", func(r *web.Request) *web.Response {
+					vault := usersecrets.From(r)
+					summary, err := vault.Upsert(r, "u_42", usersecrets.AIProviderKind("openai"), "sk-laravel-test-8888")
+					if err != nil {
+						return web.Fail(err)
+					}
+					return web.Created(summary)
+				})
+				route.Get("/secrets", func(r *web.Request) *web.Response {
+					vault := usersecrets.From(r)
+					list, err := vault.ListSummaries(r, "u_42", usersecrets.AIProviderKindPrefix)
+					if err != nil {
+						return web.Fail(err)
+					}
+					return web.JSON(list)
+				})
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("laravel.New: %v", err)
+	}
+	t.Cleanup(func() { _ = app.Close() })
+
+	postRec := httptest.NewRecorder()
+	app.ServeHTTP(postRec, httptest.NewRequest(http.MethodPost, "/api/secrets", nil))
+	if postRec.Code != http.StatusCreated {
+		t.Fatalf("POST /api/secrets status = %d, want 201; body=%s", postRec.Code, postRec.Body.String())
+	}
+	var sum usersecrets.SecretSummary
+	if err := json.Unmarshal(postRec.Body.Bytes(), &sum); err != nil {
+		t.Fatalf("unmarshal summary: %v", err)
+	}
+	if sum.Kind != "ai-provider:openai" || sum.Last4 != "8888" {
+		t.Fatalf("unexpected summary: %+v", sum)
+	}
+	if strings.Contains(postRec.Body.String(), "sk-laravel-test") {
+		t.Fatalf("HTTP response leaked plaintext: %s", postRec.Body.String())
+	}
+
+	getRec := httptest.NewRecorder()
+	app.ServeHTTP(getRec, httptest.NewRequest(http.MethodGet, "/api/secrets", nil))
+	if getRec.Code != http.StatusOK {
+		t.Fatalf("GET /api/secrets status = %d, want 200; body=%s", getRec.Code, getRec.Body.String())
+	}
+	if !strings.Contains(getRec.Body.String(), `"last4":"8888"`) {
+		t.Fatalf("expected summary in GET response, got: %s", getRec.Body.String())
+	}
+
+	// Verify APP_KEY HKDF fallback works when SECRETS_ENCRYPTION_KEY is unset.
+	fallbackEnv := config.NewEnv(map[string]string{
+		"APP_ENV": "testing",
+		"APP_KEY": "base64:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+	})
+	fallbackApp, err := laravel.New(laravel.Options{
+		Config:   config.FromEnv(fallbackEnv),
+		Env:      fallbackEnv,
+		Packages: []laravel.Package{usersecrets.New()},
+	})
+	if err != nil {
+		t.Fatalf("APP_KEY fallback laravel.New: %v", err)
+	}
+	t.Cleanup(func() { _ = fallbackApp.Close() })
+	fbVault := usersecrets.From(fallbackApp.Context(context.Background()))
+	if _, err := fbVault.Upsert(context.Background(), "u_fallback", "ai-provider:gemini", "AIza-7777"); err != nil {
+		t.Fatalf("fallback Upsert: %v", err)
+	}
+	expectedKey, _ := usersecrets.DeriveHKDFKey("base64:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=")
+	rec, ok, _ := fbVault.Store().GetRecord(context.Background(), "u_fallback", "ai-provider:gemini")
+	if !ok {
+		t.Fatalf("expected stored record")
+	}
+	if got, err := usersecrets.NewSecretBox(expectedKey).Decrypt(rec.Ciphertext); err != nil || got != "AIza-7777" {
+		t.Fatalf("APP_KEY HKDF direct decrypt = (%q, %v), want AIza-7777", got, err)
+	}
+
+	// Verify startup fails cleanly if no encryption key is configured at all.
+	emptyEnv := config.NewEnv(map[string]string{"APP_ENV": "testing"})
+	emptyCfg := config.FromEnv(emptyEnv)
+	emptyCfg.App.Key = ""
+	emptyCfg.App.PreviousKeys = nil
+	_, err = laravel.New(laravel.Options{
+		Config:   emptyCfg,
+		Env:      emptyEnv,
+		Packages: []laravel.Package{usersecrets.New()},
+	})
+	if err == nil || !errors.Is(err, usersecrets.ErrConfig) {
+		t.Fatalf("expected ErrConfig when no key set, got: %v", err)
+	}
+}

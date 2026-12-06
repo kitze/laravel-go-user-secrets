@@ -2,11 +2,13 @@ package usersecrets
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"sort"
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	laravel "go.laravel.com"
 )
@@ -77,6 +79,14 @@ type RotationReport struct {
 	Scanned        int64 `json:"scanned"`
 	Rotated        int64 `json:"rotated"`
 	AlreadyCurrent int64 `json:"alreadyCurrent"`
+	Failed         int64 `json:"failed,omitempty"`
+}
+
+// ConditionalCiphertextUpdater is an optional Store extension enabling atomic
+// compare-and-swap ciphertext rotation so concurrent Upsert/Delete operations
+// are never overwritten by stale rotation writes.
+type ConditionalCiphertextUpdater interface {
+	UpdateCiphertextIf(ctx context.Context, userID, kind, expectedCiphertext, newCiphertext string, updatedAt time.Time) (bool, error)
 }
 
 // Store defines the persistence backend for encrypted per-user secrets.
@@ -207,6 +217,22 @@ func (m *MemoryStore) UpdateCiphertext(_ context.Context, userID, kind, cipherte
 	return nil
 }
 
+// UpdateCiphertextIf atomically replaces ciphertext only if the stored record still
+// holds expectedCiphertext, preventing lost updates from concurrent Upsert/Delete.
+func (m *MemoryStore) UpdateCiphertextIf(_ context.Context, userID, kind, expectedCiphertext, newCiphertext string, updatedAt time.Time) (bool, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	k := secretKey{userID: userID, kind: kind}
+	rec, ok := m.records[k]
+	if !ok || rec.Ciphertext != expectedCiphertext {
+		return false, nil
+	}
+	rec.Ciphertext = newCiphertext
+	rec.UpdatedAt = updatedAt
+	m.records[k] = rec
+	return true, nil
+}
+
 // Vault is the encrypted per-user BYOK secret service and Laravel Package.
 // Install it in laravel.Options.Packages using New(...) and retrieve it from request
 // or job contexts via From(ctx).
@@ -282,14 +308,13 @@ func (v *Vault) Register(app *laravel.Registrar) error {
 		return err
 	}
 
-	store := cfg.Store
-	if store == nil {
-		store = NewMemoryStore()
-	}
-
 	v.mu.Lock()
 	v.box = box
-	v.store = store
+	if cfg.Store != nil {
+		v.store = cfg.Store
+	} else if v.store == nil {
+		v.store = NewMemoryStore()
+	}
 	v.autoRotateOnRead = cfg.AutoRotateOnRead
 	if v.now == nil {
 		v.now = func() time.Time { return time.Now().UTC() }
@@ -403,7 +428,7 @@ func (v *Vault) Get(ctx context.Context, userID, kind string) (string, bool, err
 
 	if autoRotate && dec.NeedsReencryption {
 		if fresh, encErr := box.Encrypt(dec.Plaintext()); encErr == nil {
-			_ = store.UpdateCiphertext(ctx, uid, k, fresh, nowFn())
+			_, _ = updateCiphertextSafe(ctx, store, uid, k, rec.Ciphertext, fresh, nowFn())
 		}
 	}
 
@@ -490,24 +515,44 @@ func (v *Vault) RotateAll(ctx context.Context) (RotationReport, error) {
 	return rotateRecords(ctx, box, store, nowFn, records)
 }
 
+func updateCiphertextSafe(ctx context.Context, store Store, userID, kind, expectedOld, fresh string, updatedAt time.Time) (bool, error) {
+	if cas, ok := store.(ConditionalCiphertextUpdater); ok {
+		return cas.UpdateCiphertextIf(ctx, userID, kind, expectedOld, fresh, updatedAt)
+	}
+	if err := store.UpdateCiphertext(ctx, userID, kind, fresh, updatedAt); err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
 func rotateRecords(ctx context.Context, box *SecretBox, store Store, nowFn func() time.Time, records []SecretRecord) (RotationReport, error) {
-	var report RotationReport
+	var (
+		report RotationReport
+		errs   []error
+	)
 	for _, rec := range records {
 		report.Scanned++
 		fresh, changed, err := box.Rotate(rec.Ciphertext)
 		if err != nil {
-			return report, err
+			report.Failed++
+			errs = append(errs, err)
+			continue
 		}
 		if changed {
-			if err := store.UpdateCiphertext(ctx, rec.UserID, rec.Kind, fresh, nowFn()); err != nil {
-				return report, err
+			updated, err := updateCiphertextSafe(ctx, store, rec.UserID, rec.Kind, rec.Ciphertext, fresh, nowFn())
+			if err != nil {
+				report.Failed++
+				errs = append(errs, err)
+				continue
 			}
-			report.Rotated++
+			if updated {
+				report.Rotated++
+			}
 		} else {
 			report.AlreadyCurrent++
 		}
 	}
-	return report, nil
+	return report, errors.Join(errs...)
 }
 
 func (v *Vault) snapshot() (*SecretBox, Store, bool, func() time.Time, error) {
@@ -547,6 +592,9 @@ func validateKind(raw string) (string, error) {
 func validateSecret(raw string) error {
 	if raw == "" || len(raw) > maxSecretBytes {
 		return inputErr("secret value must be 1..=%d bytes", maxSecretBytes)
+	}
+	if !utf8.ValidString(raw) {
+		return inputErr("secret value must be valid UTF-8")
 	}
 	return nil
 }

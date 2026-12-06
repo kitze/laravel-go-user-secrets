@@ -491,6 +491,9 @@ func SealWithIV(key [KeyBytes]byte, iv [IVBytes]byte, plaintext string) (string,
 }
 
 func sealWithIV(key [KeyBytes]byte, iv [IVBytes]byte, plaintext string) (string, error) {
+	if !utf8.ValidString(plaintext) {
+		return "", formatErr("secret plaintext must be valid UTF-8")
+	}
 	block, err := aes.NewCipher(key[:])
 	if err != nil {
 		return "", configErr("failed to initialize AES-256 cipher: %v", err)

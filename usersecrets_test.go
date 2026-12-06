@@ -452,3 +452,124 @@ func TestLaravelPackageRegistrationAndHTTPRoutes(t *testing.T) {
 		t.Fatalf("expected ErrConfig when no key set, got: %v", err)
 	}
 }
+
+type interceptingCASStore struct {
+	*usersecrets.MemoryStore
+	onBeforeUpdate func()
+}
+
+func (s *interceptingCASStore) UpdateCiphertextIf(ctx context.Context, userID, kind, expectedOld, fresh string, updatedAt time.Time) (bool, error) {
+	if s.onBeforeUpdate != nil {
+		s.onBeforeUpdate()
+	}
+	return s.MemoryStore.UpdateCiphertextIf(ctx, userID, kind, expectedOld, fresh, updatedAt)
+}
+
+func TestSecurityAuditRegressions(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+
+	primaryKey, _ := usersecrets.DecodeConfiguredKey(testHexKeyPrimary)
+	oldKey, _ := usersecrets.DecodeConfiguredKey(testHexKeyOld)
+	oldBox := usersecrets.NewSecretBox(oldKey)
+	rotatedBox := usersecrets.NewSecretBoxWithPreviousKeys(primaryKey, [][usersecrets.KeyBytes]byte{oldKey})
+
+	// 1. Invalid UTF-8 rejected upfront before encryption/persistence.
+	badUTF8 := string([]byte{0xff, 0xfe, 'a'})
+	if _, err := rotatedBox.Encrypt(badUTF8); !errors.Is(err, usersecrets.ErrFormat) {
+		t.Fatalf("Encrypt(invalid UTF-8) err = %v, want ErrFormat", err)
+	}
+	var iv [usersecrets.IVBytes]byte
+	if _, err := usersecrets.SealWithIV(primaryKey, iv, badUTF8); !errors.Is(err, usersecrets.ErrFormat) {
+		t.Fatalf("SealWithIV(invalid UTF-8) err = %v, want ErrFormat", err)
+	}
+	vCheck := usersecrets.NewVault(rotatedBox, nil)
+	if _, err := vCheck.Upsert(ctx, "u1", "k1", badUTF8); !errors.Is(err, usersecrets.ErrInvalidInput) {
+		t.Fatalf("Upsert(invalid UTF-8) err = %v, want ErrInvalidInput", err)
+	}
+
+	// 2. CAS prevents stale Get auto-rotate from overwriting a concurrent Upsert.
+	mem := usersecrets.NewMemoryStore()
+	oldSealed, err := oldBox.Encrypt("sk-old-value-1111")
+	if err != nil {
+		t.Fatalf("oldBox.Encrypt: %v", err)
+	}
+	_ = mem.UpsertRecord(ctx, usersecrets.SecretRecord{
+		UserID:     "u_race",
+		Kind:       "ai-provider:openai",
+		Ciphertext: oldSealed,
+		Last4:      "1111",
+		CreatedAt:  time.Now().UTC(),
+		UpdatedAt:  time.Now().UTC(),
+	})
+	var vault *usersecrets.Vault
+	interleaved := false
+	hooked := &interceptingCASStore{
+		MemoryStore: mem,
+		onBeforeUpdate: func() {
+			if !interleaved {
+				interleaved = true
+				// Simulate concurrent Upsert writing a newer secret before Get's rotation write lands.
+				_, _ = vault.Upsert(ctx, "u_race", "ai-provider:openai", "sk-new-value-9999")
+			}
+		},
+	}
+	vault = usersecrets.NewVault(rotatedBox, hooked).WithAutoRotateOnRead(true)
+	if got, ok, err := vault.Get(ctx, "u_race", "ai-provider:openai"); err != nil || !ok || got != "sk-old-value-1111" {
+		t.Fatalf("first Get = (%q, %v, %v)", got, ok, err)
+	}
+	// Subsequent Get MUST see the newer Upsert value, NOT the stale rotated old value!
+	if got, ok, err := vault.Get(ctx, "u_race", "ai-provider:openai"); err != nil || !ok || got != "sk-new-value-9999" {
+		t.Fatalf("concurrent Upsert was clobbered by stale rotation: got (%q, %v, %v)", got, ok, err)
+	}
+
+	// 3. RotateAll skips undecryptable row, rotates subsequent healthy rows, reports Failed & ErrAuthentication.
+	rotStore := usersecrets.NewMemoryStore()
+	var unknownKey [usersecrets.KeyBytes]byte
+	for i := range unknownKey {
+		unknownKey[i] = 0x55
+	}
+	corruptSealed, _ := usersecrets.NewSecretBox(unknownKey).Encrypt("sk-unknown-key")
+	healthyOldSealed, _ := oldBox.Encrypt("sk-healthy-old-2222")
+	_ = rotStore.UpsertRecord(ctx, usersecrets.SecretRecord{UserID: "a_corrupt", Kind: "k", Ciphertext: corruptSealed, Last4: "key"})
+	_ = rotStore.UpsertRecord(ctx, usersecrets.SecretRecord{UserID: "z_healthy", Kind: "k", Ciphertext: healthyOldSealed, Last4: "2222"})
+	rotVault := usersecrets.NewVault(rotatedBox, rotStore)
+	rep, err := rotVault.RotateAll(ctx)
+	if !errors.Is(err, usersecrets.ErrAuthentication) {
+		t.Fatalf("RotateAll err = %v, want ErrAuthentication", err)
+	}
+	if rep.Scanned != 2 || rep.Failed != 1 || rep.Rotated != 1 {
+		t.Fatalf("RotateAll report = %+v, want Scanned=2 Failed=1 Rotated=1", rep)
+	}
+	recHealthy, ok, _ := rotStore.GetRecord(ctx, "z_healthy", "k")
+	if !ok {
+		t.Fatal("missing z_healthy record")
+	}
+	if dec, decErr := usersecrets.NewSecretBox(primaryKey).Decrypt(recHealthy.Ciphertext); decErr != nil || dec != "sk-healthy-old-2222" {
+		t.Fatalf("z_healthy was not rotated under primary key: (%q, %v)", dec, decErr)
+	}
+
+	// 4. Re-registering Vault preserves default MemoryStore records.
+	env := config.NewEnv(map[string]string{
+		"APP_ENV":                "testing",
+		"APP_KEY":                "base64:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+		"SECRETS_ENCRYPTION_KEY": testHexKeyPrimary,
+	})
+	vPkg := usersecrets.New()
+	app1, err := laravel.New(laravel.Options{Config: config.FromEnv(env), Env: env, Packages: []laravel.Package{vPkg}})
+	if err != nil {
+		t.Fatalf("app1: %v", err)
+	}
+	t.Cleanup(func() { _ = app1.Close() })
+	if _, err := vPkg.Upsert(ctx, "u_keep", "k_keep", "sk-persist-1234"); err != nil {
+		t.Fatalf("Upsert before re-register: %v", err)
+	}
+	app2, err := laravel.New(laravel.Options{Config: config.FromEnv(env), Env: env, Packages: []laravel.Package{vPkg}})
+	if err != nil {
+		t.Fatalf("app2: %v", err)
+	}
+	t.Cleanup(func() { _ = app2.Close() })
+	if got, ok, err := vPkg.Get(ctx, "u_keep", "k_keep"); err != nil || !ok || got != "sk-persist-1234" {
+		t.Fatalf("re-Register wiped default store: got (%q, %v, %v)", got, ok, err)
+	}
+}

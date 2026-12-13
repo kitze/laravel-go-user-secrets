@@ -14,9 +14,10 @@ import (
 )
 
 const (
-	maxUserIDBytes = 128
-	maxKindBytes   = 128
-	maxSecretBytes = 16 * 1024
+	maxUserIDBytes            = 128
+	maxKindBytes              = 128
+	maxSecretBytes            = 16 * 1024
+	maxRetainedRotationErrors = 64
 )
 
 // Config holds settings for the usersecrets Laravel package.
@@ -27,11 +28,12 @@ const (
 //   - BETTER_AUTH_SECRET: optional ZTS / Better Auth secret (derived via HKDF-SHA256)
 //   - SECRETS_AUTO_ROTATE_ON_READ: automatically re-encrypt rows opened via a previous key
 type Config struct {
-	EncryptionKey    string
-	PreviousKeys     []string
-	BetterAuthSecret string
-	AutoRotateOnRead bool
-	Store            Store
+	EncryptionKey     string
+	PreviousKeys      []string
+	BetterAuthSecret  string
+	AutoRotateOnRead  bool
+	OnAutoRotateError func(ctx context.Context, userID, kind string, err error)
+	Store             Store
 }
 
 // String redacts all encryption key material from logs and debug output.
@@ -75,18 +77,33 @@ type SecretSummary struct {
 }
 
 // RotationReport summarizes a key-rotation pass over stored user secrets.
+// Invariant: Scanned == Rotated + AlreadyCurrent + Failed + Conflicted.
 type RotationReport struct {
 	Scanned        int64 `json:"scanned"`
 	Rotated        int64 `json:"rotated"`
 	AlreadyCurrent int64 `json:"alreadyCurrent"`
+	Conflicted     int64 `json:"conflicted,omitempty"`
 	Failed         int64 `json:"failed,omitempty"`
 }
 
-// ConditionalCiphertextUpdater is an optional Store extension enabling atomic
+// ConditionalCiphertextUpdater is a Store extension enabling atomic
 // compare-and-swap ciphertext rotation so concurrent Upsert/Delete operations
 // are never overwritten by stale rotation writes.
+// Rotation operations require the store to implement this interface.
 type ConditionalCiphertextUpdater interface {
 	UpdateCiphertextIf(ctx context.Context, userID, kind, expectedCiphertext, newCiphertext string, updatedAt time.Time) (bool, error)
+}
+
+// RecordIterator is an optional Store extension enabling bounded-memory streaming
+// iteration across all stored records during RotateAll.
+type RecordIterator interface {
+	IterateRecords(ctx context.Context, visit func(SecretRecord) error) error
+}
+
+// UserRecordIterator is an optional Store extension enabling bounded-memory streaming
+// iteration across a single user's records during RotateForUser.
+type UserRecordIterator interface {
+	IterateRecordsForUser(ctx context.Context, userID string, visit func(SecretRecord) error) error
 }
 
 // Store defines the persistence backend for encrypted per-user secrets.
@@ -120,9 +137,15 @@ func NewMemoryStore() *MemoryStore {
 	}
 }
 
-func (m *MemoryStore) UpsertRecord(_ context.Context, record SecretRecord) error {
+func (m *MemoryStore) UpsertRecord(ctx context.Context, record SecretRecord) error {
+	if err := ctxErr(ctx); err != nil {
+		return err
+	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if m.records == nil {
+		m.records = make(map[secretKey]SecretRecord)
+	}
 	k := secretKey{userID: record.UserID, kind: record.Kind}
 	if existing, ok := m.records[k]; ok {
 		record.CreatedAt = existing.CreatedAt
@@ -131,14 +154,20 @@ func (m *MemoryStore) UpsertRecord(_ context.Context, record SecretRecord) error
 	return nil
 }
 
-func (m *MemoryStore) GetRecord(_ context.Context, userID, kind string) (SecretRecord, bool, error) {
+func (m *MemoryStore) GetRecord(ctx context.Context, userID, kind string) (SecretRecord, bool, error) {
+	if err := ctxErr(ctx); err != nil {
+		return SecretRecord{}, false, err
+	}
 	m.mu.RLock()
 	defer m.mu.RUnlock()
 	rec, ok := m.records[secretKey{userID: userID, kind: kind}]
 	return rec, ok, nil
 }
 
-func (m *MemoryStore) DeleteRecord(_ context.Context, userID, kind string) (bool, error) {
+func (m *MemoryStore) DeleteRecord(ctx context.Context, userID, kind string) (bool, error) {
+	if err := ctxErr(ctx); err != nil {
+		return false, err
+	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	k := secretKey{userID: userID, kind: kind}
@@ -149,9 +178,11 @@ func (m *MemoryStore) DeleteRecord(_ context.Context, userID, kind string) (bool
 	return true, nil
 }
 
-func (m *MemoryStore) ListSummaries(_ context.Context, userID, kindPrefix string) ([]SecretSummary, error) {
+func (m *MemoryStore) ListSummaries(ctx context.Context, userID, kindPrefix string) ([]SecretSummary, error) {
+	if err := ctxErr(ctx); err != nil {
+		return nil, err
+	}
 	m.mu.RLock()
-	defer m.mu.RUnlock()
 	summaries := make([]SecretSummary, 0)
 	for _, rec := range m.records {
 		if rec.UserID != userID {
@@ -166,34 +197,41 @@ func (m *MemoryStore) ListSummaries(_ context.Context, userID, kindPrefix string
 			UpdatedAt: rec.UpdatedAt,
 		})
 	}
+	m.mu.RUnlock()
 	sort.Slice(summaries, func(i, j int) bool {
 		return summaries[i].Kind < summaries[j].Kind
 	})
 	return summaries, nil
 }
 
-func (m *MemoryStore) ListRecordsForUser(_ context.Context, userID string) ([]SecretRecord, error) {
+func (m *MemoryStore) ListRecordsForUser(ctx context.Context, userID string) ([]SecretRecord, error) {
+	if err := ctxErr(ctx); err != nil {
+		return nil, err
+	}
 	m.mu.RLock()
-	defer m.mu.RUnlock()
 	out := make([]SecretRecord, 0)
 	for _, rec := range m.records {
 		if rec.UserID == userID {
 			out = append(out, rec)
 		}
 	}
+	m.mu.RUnlock()
 	sort.Slice(out, func(i, j int) bool {
 		return out[i].Kind < out[j].Kind
 	})
 	return out, nil
 }
 
-func (m *MemoryStore) ListAllRecords(_ context.Context) ([]SecretRecord, error) {
+func (m *MemoryStore) ListAllRecords(ctx context.Context) ([]SecretRecord, error) {
+	if err := ctxErr(ctx); err != nil {
+		return nil, err
+	}
 	m.mu.RLock()
-	defer m.mu.RUnlock()
 	out := make([]SecretRecord, 0, len(m.records))
 	for _, rec := range m.records {
 		out = append(out, rec)
 	}
+	m.mu.RUnlock()
 	sort.Slice(out, func(i, j int) bool {
 		if out[i].UserID != out[j].UserID {
 			return out[i].UserID < out[j].UserID
@@ -203,7 +241,46 @@ func (m *MemoryStore) ListAllRecords(_ context.Context) ([]SecretRecord, error) 
 	return out, nil
 }
 
-func (m *MemoryStore) UpdateCiphertext(_ context.Context, userID, kind, ciphertext string, updatedAt time.Time) error {
+// IterateRecords visits all stored records in deterministic (UserID, Kind) order
+// without holding the store lock during visit callbacks.
+func (m *MemoryStore) IterateRecords(ctx context.Context, visit func(SecretRecord) error) error {
+	records, err := m.ListAllRecords(ctx)
+	if err != nil {
+		return err
+	}
+	for _, rec := range records {
+		if err := ctxErr(ctx); err != nil {
+			return err
+		}
+		if err := visit(rec); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// IterateRecordsForUser visits all records for userID in deterministic Kind order
+// without holding the store lock during visit callbacks.
+func (m *MemoryStore) IterateRecordsForUser(ctx context.Context, userID string, visit func(SecretRecord) error) error {
+	records, err := m.ListRecordsForUser(ctx, userID)
+	if err != nil {
+		return err
+	}
+	for _, rec := range records {
+		if err := ctxErr(ctx); err != nil {
+			return err
+		}
+		if err := visit(rec); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (m *MemoryStore) UpdateCiphertext(ctx context.Context, userID, kind, ciphertext string, updatedAt time.Time) error {
+	if err := ctxErr(ctx); err != nil {
+		return err
+	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	k := secretKey{userID: userID, kind: kind}
@@ -219,7 +296,10 @@ func (m *MemoryStore) UpdateCiphertext(_ context.Context, userID, kind, cipherte
 
 // UpdateCiphertextIf atomically replaces ciphertext only if the stored record still
 // holds expectedCiphertext, preventing lost updates from concurrent Upsert/Delete.
-func (m *MemoryStore) UpdateCiphertextIf(_ context.Context, userID, kind, expectedCiphertext, newCiphertext string, updatedAt time.Time) (bool, error) {
+func (m *MemoryStore) UpdateCiphertextIf(ctx context.Context, userID, kind, expectedCiphertext, newCiphertext string, updatedAt time.Time) (bool, error) {
+	if err := ctxErr(ctx); err != nil {
+		return false, err
+	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	k := secretKey{userID: userID, kind: kind}
@@ -233,16 +313,26 @@ func (m *MemoryStore) UpdateCiphertextIf(_ context.Context, userID, kind, expect
 	return true, nil
 }
 
+func ctxErr(ctx context.Context) error {
+	if ctx == nil {
+		return nil
+	}
+	return ctx.Err()
+}
+
 // Vault is the encrypted per-user BYOK secret service and Laravel Package.
 // Install it in laravel.Options.Packages using New(...) and retrieve it from request
 // or job contexts via From(ctx).
 type Vault struct {
-	configure        []func(*Config)
-	mu               sync.RWMutex
-	box              *SecretBox
-	store            Store
-	autoRotateOnRead bool
-	now              func() time.Time
+	configure            []func(*Config)
+	mu                   sync.RWMutex
+	box                  *SecretBox
+	store                Store
+	autoRotateOnRead     bool
+	autoRotateSet        bool
+	onAutoRotateError    func(ctx context.Context, userID, kind string, err error)
+	onAutoRotateErrorSet bool
+	now                  func() time.Time
 }
 
 // Ensure Vault implements laravel.Package at compile time.
@@ -271,10 +361,23 @@ func NewVault(box *SecretBox, store Store) *Vault {
 }
 
 // WithAutoRotateOnRead enables or disables lazy re-encryption when Get opens a secret
-// sealed under a previous key.
+// sealed under a previous key. Explicit calls take precedence over environment defaults
+// during Laravel Register.
 func (v *Vault) WithAutoRotateOnRead(enabled bool) *Vault {
 	v.mu.Lock()
 	v.autoRotateOnRead = enabled
+	v.autoRotateSet = true
+	v.mu.Unlock()
+	return v
+}
+
+// WithAutoRotateErrorHandler installs an optional callback invoked when best-effort
+// lazy rotation during Get fails to encrypt or persist a rotated ciphertext.
+// Conditional-update conflicts (concurrent upsert/delete) are not treated as errors.
+func (v *Vault) WithAutoRotateErrorHandler(fn func(ctx context.Context, userID, kind string, err error)) *Vault {
+	v.mu.Lock()
+	v.onAutoRotateError = fn
+	v.onAutoRotateErrorSet = true
 	v.mu.Unlock()
 	return v
 }
@@ -315,7 +418,12 @@ func (v *Vault) Register(app *laravel.Registrar) error {
 	} else if v.store == nil {
 		v.store = NewMemoryStore()
 	}
-	v.autoRotateOnRead = cfg.AutoRotateOnRead
+	if !v.autoRotateSet {
+		v.autoRotateOnRead = cfg.AutoRotateOnRead
+	}
+	if !v.onAutoRotateErrorSet {
+		v.onAutoRotateError = cfg.OnAutoRotateError
+	}
 	if v.now == nil {
 		v.now = func() time.Time { return time.Now().UTC() }
 	}
@@ -366,7 +474,7 @@ func (v *Vault) Upsert(ctx context.Context, userID, kind, plaintext string) (Sec
 		return SecretSummary{}, err
 	}
 
-	box, store, _, nowFn, err := v.snapshot()
+	box, store, _, _, nowFn, err := v.snapshot()
 	if err != nil {
 		return SecretSummary{}, err
 	}
@@ -411,7 +519,7 @@ func (v *Vault) Get(ctx context.Context, userID, kind string) (string, bool, err
 		return "", false, err
 	}
 
-	box, store, autoRotate, nowFn, err := v.snapshot()
+	box, store, autoRotate, onAutoRotateErr, nowFn, err := v.snapshot()
 	if err != nil {
 		return "", false, err
 	}
@@ -423,12 +531,19 @@ func (v *Vault) Get(ctx context.Context, userID, kind string) (string, bool, err
 
 	dec, err := box.DecryptWithStatus(rec.Ciphertext)
 	if err != nil {
-		return "", false, err
+		return "", false, &StoredRecordError{Err: err}
 	}
 
 	if autoRotate && dec.NeedsReencryption {
-		if fresh, encErr := box.Encrypt(dec.Plaintext()); encErr == nil {
-			_, _ = updateCiphertextSafe(ctx, store, uid, k, rec.Ciphertext, fresh, nowFn())
+		fresh, encErr := box.Encrypt(dec.Plaintext())
+		if encErr != nil {
+			if onAutoRotateErr != nil {
+				onAutoRotateErr(ctx, uid, k, encErr)
+			}
+		} else if _, updErr := updateCiphertextSafe(ctx, store, uid, k, rec.Ciphertext, fresh, nowFn()); updErr != nil {
+			if onAutoRotateErr != nil {
+				onAutoRotateErr(ctx, uid, k, updErr)
+			}
 		}
 	}
 
@@ -446,7 +561,7 @@ func (v *Vault) Delete(ctx context.Context, userID, kind string) (bool, error) {
 		return false, err
 	}
 
-	_, store, _, _, err := v.snapshot()
+	_, store, _, _, _, err := v.snapshot()
 	if err != nil {
 		return false, err
 	}
@@ -463,17 +578,29 @@ func (v *Vault) ListSummaries(ctx context.Context, userID, kindPrefix string) ([
 		return nil, err
 	}
 
-	_, store, _, _, err := v.snapshot()
+	_, store, _, _, _, err := v.snapshot()
 	if err != nil {
 		return nil, err
 	}
 
-	return store.ListSummaries(ctx, uid, kindPrefix)
+	summaries, err := store.ListSummaries(ctx, uid, kindPrefix)
+	if err != nil {
+		return nil, err
+	}
+	if len(summaries) <= 1 {
+		return summaries, nil
+	}
+	ordered := make([]SecretSummary, len(summaries))
+	copy(ordered, summaries)
+	sort.Slice(ordered, func(i, j int) bool {
+		return ordered[i].Kind < ordered[j].Kind
+	})
+	return ordered, nil
 }
 
 // Rotate re-encrypts a single sealed envelope with the active primary key if needed.
 func (v *Vault) Rotate(sealed string) (string, bool, error) {
-	box, _, _, _, err := v.snapshot()
+	box, _, _, _, _, err := v.snapshot()
 	if err != nil {
 		return "", false, err
 	}
@@ -487,9 +614,22 @@ func (v *Vault) RotateForUser(ctx context.Context, userID string) (RotationRepor
 		return RotationReport{}, err
 	}
 
-	box, store, _, nowFn, err := v.snapshot()
+	box, store, _, _, nowFn, err := v.snapshot()
 	if err != nil {
 		return RotationReport{}, err
+	}
+
+	if err := ctxErr(ctx); err != nil {
+		return RotationReport{}, err
+	}
+	if _, ok := store.(ConditionalCiphertextUpdater); !ok {
+		return RotationReport{}, configErr("ciphertext rotation requires atomic conditional updates")
+	}
+
+	if iter, ok := store.(UserRecordIterator); ok {
+		return rotateStream(ctx, box, store, nowFn, func(visit func(SecretRecord) error) error {
+			return iter.IterateRecordsForUser(ctx, uid, visit)
+		})
 	}
 
 	records, err := store.ListRecordsForUser(ctx, uid)
@@ -502,9 +642,22 @@ func (v *Vault) RotateForUser(ctx context.Context, userID string) (RotationRepor
 
 // RotateAll re-encrypts all secrets across the store sealed under a previous key.
 func (v *Vault) RotateAll(ctx context.Context) (RotationReport, error) {
-	box, store, _, nowFn, err := v.snapshot()
+	box, store, _, _, nowFn, err := v.snapshot()
 	if err != nil {
 		return RotationReport{}, err
+	}
+
+	if err := ctxErr(ctx); err != nil {
+		return RotationReport{}, err
+	}
+	if _, ok := store.(ConditionalCiphertextUpdater); !ok {
+		return RotationReport{}, configErr("ciphertext rotation requires atomic conditional updates")
+	}
+
+	if iter, ok := store.(RecordIterator); ok {
+		return rotateStream(ctx, box, store, nowFn, func(visit func(SecretRecord) error) error {
+			return iter.IterateRecords(ctx, visit)
+		})
 	}
 
 	records, err := store.ListAllRecords(ctx)
@@ -516,62 +669,108 @@ func (v *Vault) RotateAll(ctx context.Context) (RotationReport, error) {
 }
 
 func updateCiphertextSafe(ctx context.Context, store Store, userID, kind, expectedOld, fresh string, updatedAt time.Time) (bool, error) {
-	if cas, ok := store.(ConditionalCiphertextUpdater); ok {
-		return cas.UpdateCiphertextIf(ctx, userID, kind, expectedOld, fresh, updatedAt)
+	cas, ok := store.(ConditionalCiphertextUpdater)
+	if !ok {
+		return false, configErr("ciphertext rotation requires atomic conditional updates")
 	}
-	if err := store.UpdateCiphertext(ctx, userID, kind, fresh, updatedAt); err != nil {
-		return false, err
+	return cas.UpdateCiphertextIf(ctx, userID, kind, expectedOld, fresh, updatedAt)
+}
+
+type rotationAccumulator struct {
+	report          RotationReport
+	errs            []error
+	omittedErrCount int64
+}
+
+func (a *rotationAccumulator) recordFailure(err error) {
+	a.report.Failed++
+	if len(a.errs) < maxRetainedRotationErrors {
+		a.errs = append(a.errs, err)
+	} else {
+		a.omittedErrCount++
 	}
-	return true, nil
+}
+
+func (a *rotationAccumulator) process(ctx context.Context, box *SecretBox, store Store, nowFn func() time.Time, rec SecretRecord) error {
+	if err := ctxErr(ctx); err != nil {
+		return err
+	}
+	a.report.Scanned++
+	fresh, changed, err := box.Rotate(rec.Ciphertext)
+	if err != nil {
+		a.recordFailure(err)
+		return nil
+	}
+	if changed {
+		updated, err := updateCiphertextSafe(ctx, store, rec.UserID, rec.Kind, rec.Ciphertext, fresh, nowFn())
+		if err != nil {
+			if ctxErr(ctx) != nil && errors.Is(err, ctxErr(ctx)) {
+				a.report.Failed++
+				return err
+			}
+			a.recordFailure(err)
+			return nil
+		}
+		if updated {
+			a.report.Rotated++
+		} else {
+			a.report.Conflicted++
+		}
+	} else {
+		a.report.AlreadyCurrent++
+	}
+	return nil
+}
+
+func (a *rotationAccumulator) finish(terminalErr error) (RotationReport, error) {
+	errs := a.errs
+	if a.omittedErrCount > 0 {
+		errs = append(errs, fmt.Errorf("... and %d more rotation errors omitted", a.omittedErrCount))
+	}
+	if terminalErr != nil {
+		errs = append(errs, terminalErr)
+	}
+	return a.report, errors.Join(errs...)
+}
+
+func rotateStream(ctx context.Context, box *SecretBox, store Store, nowFn func() time.Time, iterate func(visit func(SecretRecord) error) error) (RotationReport, error) {
+	var acc rotationAccumulator
+	iterErr := iterate(func(rec SecretRecord) error {
+		return acc.process(ctx, box, store, nowFn, rec)
+	})
+	return acc.finish(iterErr)
 }
 
 func rotateRecords(ctx context.Context, box *SecretBox, store Store, nowFn func() time.Time, records []SecretRecord) (RotationReport, error) {
-	var (
-		report RotationReport
-		errs   []error
-	)
+	var acc rotationAccumulator
 	for _, rec := range records {
-		report.Scanned++
-		fresh, changed, err := box.Rotate(rec.Ciphertext)
-		if err != nil {
-			report.Failed++
-			errs = append(errs, err)
-			continue
-		}
-		if changed {
-			updated, err := updateCiphertextSafe(ctx, store, rec.UserID, rec.Kind, rec.Ciphertext, fresh, nowFn())
-			if err != nil {
-				report.Failed++
-				errs = append(errs, err)
-				continue
-			}
-			if updated {
-				report.Rotated++
-			}
-		} else {
-			report.AlreadyCurrent++
+		if err := acc.process(ctx, box, store, nowFn, rec); err != nil {
+			return acc.finish(err)
 		}
 	}
-	return report, errors.Join(errs...)
+	return acc.finish(nil)
 }
 
-func (v *Vault) snapshot() (*SecretBox, Store, bool, func() time.Time, error) {
+func (v *Vault) snapshot() (*SecretBox, Store, bool, func(context.Context, string, string, error), func() time.Time, error) {
 	v.mu.RLock()
 	defer v.mu.RUnlock()
 	if v.box == nil || v.store == nil {
-		return nil, nil, false, nil, configErr("vault is not initialized; call Register or NewVault")
+		return nil, nil, false, nil, nil, configErr("vault is not initialized; call Register or NewVault")
 	}
 	nowFn := v.now
 	if nowFn == nil {
 		nowFn = func() time.Time { return time.Now().UTC() }
 	}
-	return v.box, v.store, v.autoRotateOnRead, nowFn, nil
+	return v.box, v.store, v.autoRotateOnRead, v.onAutoRotateError, nowFn, nil
 }
 
 func validateUserID(raw string) (string, error) {
 	trimmed := strings.TrimSpace(raw)
 	if trimmed == "" || len(trimmed) > maxUserIDBytes {
 		return "", inputErr("user_id must be 1..=%d bytes", maxUserIDBytes)
+	}
+	if !utf8.ValidString(trimmed) {
+		return "", inputErr("user_id must be valid UTF-8")
 	}
 	return trimmed, nil
 }
@@ -580,6 +779,9 @@ func validateKind(raw string) (string, error) {
 	trimmed := strings.TrimSpace(raw)
 	if trimmed == "" || len(trimmed) > maxKindBytes {
 		return "", inputErr("kind must be 1..=%d bytes", maxKindBytes)
+	}
+	if !utf8.ValidString(trimmed) {
+		return "", inputErr("kind must be valid UTF-8")
 	}
 	for i := 0; i < len(trimmed); i++ {
 		if trimmed[i] < 0x20 || trimmed[i] == 0x7f {

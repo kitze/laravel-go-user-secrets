@@ -573,3 +573,546 @@ func TestSecurityAuditRegressions(t *testing.T) {
 		t.Fatalf("re-Register wiped default store: got (%q, %v, %v)", got, ok, err)
 	}
 }
+
+// baseOnlyStore implements ONLY usersecrets.Store (not ConditionalCiphertextUpdater).
+type baseOnlyStore struct {
+	mu                   sync.Mutex
+	inner                *usersecrets.MemoryStore
+	updateCiphertextHits int
+}
+
+func (s *baseOnlyStore) UpsertRecord(ctx context.Context, record usersecrets.SecretRecord) error {
+	return s.inner.UpsertRecord(ctx, record)
+}
+func (s *baseOnlyStore) GetRecord(ctx context.Context, userID, kind string) (usersecrets.SecretRecord, bool, error) {
+	return s.inner.GetRecord(ctx, userID, kind)
+}
+func (s *baseOnlyStore) DeleteRecord(ctx context.Context, userID, kind string) (bool, error) {
+	return s.inner.DeleteRecord(ctx, userID, kind)
+}
+func (s *baseOnlyStore) ListSummaries(ctx context.Context, userID, kindPrefix string) ([]usersecrets.SecretSummary, error) {
+	return s.inner.ListSummaries(ctx, userID, kindPrefix)
+}
+func (s *baseOnlyStore) ListRecordsForUser(ctx context.Context, userID string) ([]usersecrets.SecretRecord, error) {
+	return s.inner.ListRecordsForUser(ctx, userID)
+}
+func (s *baseOnlyStore) ListAllRecords(ctx context.Context) ([]usersecrets.SecretRecord, error) {
+	return s.inner.ListAllRecords(ctx)
+}
+func (s *baseOnlyStore) UpdateCiphertext(ctx context.Context, userID, kind, ciphertext string, updatedAt time.Time) error {
+	s.mu.Lock()
+	s.updateCiphertextHits++
+	s.mu.Unlock()
+	return s.inner.UpdateCiphertext(ctx, userID, kind, ciphertext, updatedAt)
+}
+
+type failingCASStore struct {
+	*usersecrets.MemoryStore
+	casErr error
+}
+
+func (s *failingCASStore) UpdateCiphertextIf(_ context.Context, _, _, _, _ string, _ time.Time) (bool, error) {
+	return false, s.casErr
+}
+
+type streamingStore struct {
+	*usersecrets.MemoryStore
+	records        []usersecrets.SecretRecord
+	listAllCalled  bool
+	processedWhile bool
+	yielded        int
+	updated        int
+}
+
+func (s *streamingStore) ListAllRecords(ctx context.Context) ([]usersecrets.SecretRecord, error) {
+	s.listAllCalled = true
+	return s.MemoryStore.ListAllRecords(ctx)
+}
+
+func (s *streamingStore) UpdateCiphertextIf(ctx context.Context, userID, kind, expectedOld, fresh string, updatedAt time.Time) (bool, error) {
+	if s.yielded < len(s.records) {
+		s.processedWhile = true
+	}
+	s.updated++
+	return s.MemoryStore.UpdateCiphertextIf(ctx, userID, kind, expectedOld, fresh, updatedAt)
+}
+
+func (s *streamingStore) IterateRecords(ctx context.Context, visit func(usersecrets.SecretRecord) error) error {
+	for _, rec := range s.records {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		s.yielded++
+		if err := visit(rec); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+type unsortedSummariesStore struct {
+	*usersecrets.MemoryStore
+	raw []usersecrets.SecretSummary
+}
+
+func (s *unsortedSummariesStore) ListSummaries(_ context.Context, _, _ string) ([]usersecrets.SecretSummary, error) {
+	return s.raw, nil
+}
+
+func TestAstraRegressionNonCASRotationRefused(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+
+	primaryKey, _ := usersecrets.DecodeConfiguredKey(testHexKeyPrimary)
+	oldKey, _ := usersecrets.DecodeConfiguredKey(testHexKeyOld)
+	oldBox := usersecrets.NewSecretBox(oldKey)
+	rotatedBox := usersecrets.NewSecretBoxWithPreviousKeys(primaryKey, [][usersecrets.KeyBytes]byte{oldKey})
+
+	base := &baseOnlyStore{inner: usersecrets.NewMemoryStore()}
+	oldSealed, err := oldBox.Encrypt("sk-old-1111")
+	if err != nil {
+		t.Fatalf("oldBox.Encrypt: %v", err)
+	}
+	_ = base.UpsertRecord(ctx, usersecrets.SecretRecord{
+		UserID: "u1", Kind: "k1", Ciphertext: oldSealed, Last4: "1111",
+	})
+
+	var hookCalls int
+	var hookErr error
+	vault := usersecrets.NewVault(rotatedBox, base).
+		WithAutoRotateOnRead(true).
+		WithAutoRotateErrorHandler(func(_ context.Context, _, _ string, err error) {
+			hookCalls++
+			hookErr = err
+		})
+
+	// Lazy rotation must NOT fall back to unconditional UpdateCiphertext.
+	plain, ok, err := vault.Get(ctx, "u1", "k1")
+	if err != nil || !ok || plain != "sk-old-1111" {
+		t.Fatalf("Get = (%q, %v, %v)", plain, ok, err)
+	}
+	if base.updateCiphertextHits != 0 {
+		t.Fatalf("expected 0 unconditional UpdateCiphertext calls, got %d", base.updateCiphertextHits)
+	}
+	if hookCalls != 1 || !errors.Is(hookErr, usersecrets.ErrConfig) {
+		t.Fatalf("hook = (%d, %v), want (1, ErrConfig)", hookCalls, hookErr)
+	}
+
+	// Batch rotation must also refuse non-CAS stores without unconditional writes.
+	if _, err := vault.RotateAll(ctx); !errors.Is(err, usersecrets.ErrConfig) {
+		t.Fatalf("RotateAll err = %v, want ErrConfig", err)
+	}
+	if _, err := vault.RotateForUser(ctx, "u1"); !errors.Is(err, usersecrets.ErrConfig) {
+		t.Fatalf("RotateForUser err = %v, want ErrConfig", err)
+	}
+	if base.updateCiphertextHits != 0 {
+		t.Fatalf("expected 0 unconditional UpdateCiphertext calls after batch rotate, got %d", base.updateCiphertextHits)
+	}
+}
+
+func TestAstraRegressionAutoRotateErrorHook(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+
+	primaryKey, _ := usersecrets.DecodeConfiguredKey(testHexKeyPrimary)
+	oldKey, _ := usersecrets.DecodeConfiguredKey(testHexKeyOld)
+	oldBox := usersecrets.NewSecretBox(oldKey)
+	rotatedBox := usersecrets.NewSecretBoxWithPreviousKeys(primaryKey, [][usersecrets.KeyBytes]byte{oldKey})
+
+	sentinel := errors.New("db write failed")
+	mem := usersecrets.NewMemoryStore()
+	oldSealed, _ := oldBox.Encrypt("sk-persist-err-4444")
+	_ = mem.UpsertRecord(ctx, usersecrets.SecretRecord{
+		UserID: "u1", Kind: "ai-provider:openai", Ciphertext: oldSealed, Last4: "4444",
+	})
+
+	store := &failingCASStore{MemoryStore: mem, casErr: sentinel}
+	var gotCount int
+	var gotUID, gotKind string
+	var gotErr error
+	vault := usersecrets.NewVault(rotatedBox, store).
+		WithAutoRotateOnRead(true).
+		WithAutoRotateErrorHandler(func(_ context.Context, uid, kind string, err error) {
+			gotCount++
+			gotUID, gotKind, gotErr = uid, kind, err
+		})
+
+	plain, ok, err := vault.Get(ctx, "u1", "ai-provider:openai")
+	if err != nil || !ok || plain != "sk-persist-err-4444" {
+		t.Fatalf("Get = (%q, %v, %v)", plain, ok, err)
+	}
+	if gotCount != 1 || gotUID != "u1" || gotKind != "ai-provider:openai" || !errors.Is(gotErr, sentinel) {
+		t.Fatalf("hook got (%d, %q, %q, %v), want (1, u1, ai-provider:openai, sentinel)", gotCount, gotUID, gotKind, gotErr)
+	}
+	rec, ok, _ := mem.GetRecord(ctx, "u1", "ai-provider:openai")
+	if !ok || rec.Ciphertext != oldSealed {
+		t.Fatalf("original record should remain unchanged")
+	}
+
+	// CAS conflict (false, nil) must NOT invoke the error handler.
+	var conflictHookCalls int
+	var v2 *usersecrets.Vault
+	interleaved := false
+	conflictStore := &interceptingCASStore{
+		MemoryStore: mem,
+		onBeforeUpdate: func() {
+			if !interleaved {
+				interleaved = true
+				_, _ = v2.Upsert(ctx, "u1", "ai-provider:openai", "sk-concurrent-5555")
+			}
+		},
+	}
+	v2 = usersecrets.NewVault(rotatedBox, conflictStore).
+		WithAutoRotateOnRead(true).
+		WithAutoRotateErrorHandler(func(_ context.Context, _, _ string, _ error) {
+			conflictHookCalls++
+		})
+	if _, ok, err := v2.Get(ctx, "u1", "ai-provider:openai"); err != nil || !ok {
+		t.Fatalf("conflict Get failed: %v", err)
+	}
+	if conflictHookCalls != 0 {
+		t.Fatalf("CAS conflict should not trigger error hook, got %d calls", conflictHookCalls)
+	}
+}
+
+func TestAstraRegressionRotationConflictsCancellationAndStreaming(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+
+	primaryKey, _ := usersecrets.DecodeConfiguredKey(testHexKeyPrimary)
+	oldKey, _ := usersecrets.DecodeConfiguredKey(testHexKeyOld)
+	oldBox := usersecrets.NewSecretBox(oldKey)
+	rotatedBox := usersecrets.NewSecretBoxWithPreviousKeys(primaryKey, [][usersecrets.KeyBytes]byte{oldKey})
+
+	// 1. Conflicted counter on concurrent update & concurrent delete.
+	mem := usersecrets.NewMemoryStore()
+	sUpdate, _ := oldBox.Encrypt("sk-old-update")
+	sDelete, _ := oldBox.Encrypt("sk-old-delete")
+	_ = mem.UpsertRecord(ctx, usersecrets.SecretRecord{UserID: "u1", Kind: "a_update", Ciphertext: sUpdate, Last4: "date"})
+	_ = mem.UpsertRecord(ctx, usersecrets.SecretRecord{UserID: "u1", Kind: "b_delete", Ciphertext: sDelete, Last4: "lete"})
+
+	var v *usersecrets.Vault
+	step := 0
+	hooked := &interceptingCASStore{
+		MemoryStore: mem,
+		onBeforeUpdate: func() {
+			step++
+			if step == 1 {
+				_, _ = v.Upsert(ctx, "u1", "a_update", "sk-newer-update")
+			} else if step == 2 {
+				_, _ = v.Delete(ctx, "u1", "b_delete")
+			}
+		},
+	}
+	v = usersecrets.NewVault(rotatedBox, hooked)
+	rep, err := v.RotateAll(ctx)
+	if err != nil {
+		t.Fatalf("RotateAll with conflicts returned err: %v", err)
+	}
+	if rep.Scanned != 2 || rep.Conflicted != 2 || rep.Rotated != 0 || rep.AlreadyCurrent != 0 || rep.Failed != 0 {
+		t.Fatalf("report = %+v, want Scanned=2 Conflicted=2", rep)
+	}
+	if rep.Scanned != rep.Rotated+rep.AlreadyCurrent+rep.Failed+rep.Conflicted {
+		t.Fatalf("invariant broken: %+v", rep)
+	}
+	if got, ok, err := v.Get(ctx, "u1", "a_update"); err != nil || !ok || got != "sk-newer-update" {
+		t.Fatalf("concurrent update lost: (%q, %v, %v)", got, ok, err)
+	}
+	if _, ok, err := v.Get(ctx, "u1", "b_delete"); err != nil || ok {
+		t.Fatalf("concurrent delete resurrected: (%v, %v)", ok, err)
+	}
+
+	// 2. Context cancellation before and mid-batch.
+	canceledCtx, cancel := context.WithCancel(ctx)
+	cancel()
+	repCancel, err := v.RotateAll(canceledCtx)
+	if !errors.Is(err, context.Canceled) || repCancel.Scanned != 0 {
+		t.Fatalf("pre-canceled RotateAll = (%+v, %v), want Scanned=0 + context.Canceled", repCancel, err)
+	}
+
+	memCancel := usersecrets.NewMemoryStore()
+	for i := range 3 {
+		c, _ := oldBox.Encrypt(fmt.Sprintf("sk-cancel-%d", i))
+		_ = memCancel.UpsertRecord(ctx, usersecrets.SecretRecord{
+			UserID: "u1", Kind: fmt.Sprintf("k_%d", i), Ciphertext: c, Last4: "0000",
+		})
+	}
+	midCtx, midCancel := context.WithCancel(ctx)
+	var midCalls int
+	midStore := &interceptingCASStore{
+		MemoryStore: memCancel,
+		onBeforeUpdate: func() {
+			midCalls++
+			if midCalls == 1 {
+				// Let first CAS succeed, then cancel before second record.
+			}
+		},
+	}
+	// Cancel right after first update completes by using streamingStore wrapper.
+	midStream := &streamingStore{MemoryStore: midStore.MemoryStore}
+	allRecs, _ := memCancel.ListAllRecords(ctx)
+	midStream.records = allRecs
+	var wrappedMid = &postUpdateCancelStore{
+		streamingStore: midStream,
+		cancel:         midCancel,
+	}
+	vMid := usersecrets.NewVault(rotatedBox, wrappedMid)
+	repMid, err := vMid.RotateAll(midCtx)
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("mid-cancel RotateAll err = %v, want context.Canceled", err)
+	}
+	if repMid.Scanned != 1 || repMid.Rotated != 1 {
+		t.Fatalf("mid-cancel report = %+v, want Scanned=1 Rotated=1", repMid)
+	}
+
+	// 3. Streaming RecordIterator begins processing before enumeration finishes and does not call ListAllRecords.
+	streamMem := usersecrets.NewMemoryStore()
+	streamRecs := make([]usersecrets.SecretRecord, 0, 10)
+	for i := range 10 {
+		c, _ := oldBox.Encrypt(fmt.Sprintf("sk-stream-%02d", i))
+		rec := usersecrets.SecretRecord{
+			UserID: "u_stream", Kind: fmt.Sprintf("k_%02d", i), Ciphertext: c, Last4: "0000",
+		}
+		_ = streamMem.UpsertRecord(ctx, rec)
+		streamRecs = append(streamRecs, rec)
+	}
+	ss := &streamingStore{MemoryStore: streamMem, records: streamRecs}
+	vStream := usersecrets.NewVault(rotatedBox, ss)
+	repStream, err := vStream.RotateAll(ctx)
+	if err != nil {
+		t.Fatalf("streaming RotateAll: %v", err)
+	}
+	if ss.listAllCalled {
+		t.Fatalf("RotateAll called ListAllRecords instead of RecordIterator.IterateRecords")
+	}
+	if !ss.processedWhile {
+		t.Fatalf("expected streaming rotation to process records incrementally before full enumeration")
+	}
+	if repStream.Scanned != 10 || repStream.Rotated != 10 {
+		t.Fatalf("streaming report = %+v, want 10/10", repStream)
+	}
+}
+
+type postUpdateCancelStore struct {
+	*streamingStore
+	cancel context.CancelFunc
+}
+
+func (s *postUpdateCancelStore) UpdateCiphertextIf(ctx context.Context, userID, kind, expectedOld, fresh string, updatedAt time.Time) (bool, error) {
+	ok, err := s.streamingStore.UpdateCiphertextIf(ctx, userID, kind, expectedOld, fresh, updatedAt)
+	if ok && err == nil {
+		s.cancel()
+	}
+	return ok, err
+}
+
+func TestAstraRegressionLaravelAutoRotateOverrideAndStoredRecordHTTP500(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+
+	primaryKey, _ := usersecrets.DecodeConfiguredKey(testHexKeyPrimary)
+	oldKey, _ := usersecrets.DecodeConfiguredKey(testHexKeyOld)
+	oldBox := usersecrets.NewSecretBox(oldKey)
+	oldSealed, _ := oldBox.Encrypt("sk-auto-override-1234")
+
+	// 1. Explicit WithAutoRotateOnRead(true) survives Register even when env var is unset.
+	envUnset := config.NewEnv(map[string]string{
+		"APP_ENV":                "testing",
+		"SECRETS_ENCRYPTION_KEY": testHexKeyPrimary,
+		"SECRETS_PREVIOUS_KEYS":  testHexKeyOld,
+	})
+	vTrue := usersecrets.New().WithAutoRotateOnRead(true)
+	appTrue, err := laravel.New(laravel.Options{
+		Config:   config.FromEnv(envUnset),
+		Env:      envUnset,
+		Packages: []laravel.Package{vTrue},
+	})
+	if err != nil {
+		t.Fatalf("appTrue: %v", err)
+	}
+	t.Cleanup(func() { _ = appTrue.Close() })
+	_ = vTrue.Store().UpsertRecord(ctx, usersecrets.SecretRecord{
+		UserID: "u1", Kind: "k1", Ciphertext: oldSealed, Last4: "1234",
+	})
+	if _, ok, err := vTrue.Get(ctx, "u1", "k1"); err != nil || !ok {
+		t.Fatalf("vTrue.Get: %v", err)
+	}
+	rec, _, _ := vTrue.Store().GetRecord(ctx, "u1", "k1")
+	if rec.Ciphertext == oldSealed {
+		t.Fatalf("WithAutoRotateOnRead(true) was overridden by Register")
+	}
+
+	// 2. Explicit WithAutoRotateOnRead(false) survives Register even when env var is true.
+	envTrue := config.NewEnv(map[string]string{
+		"APP_ENV":                     "testing",
+		"SECRETS_ENCRYPTION_KEY":      testHexKeyPrimary,
+		"SECRETS_PREVIOUS_KEYS":       testHexKeyOld,
+		"SECRETS_AUTO_ROTATE_ON_READ": "true",
+	})
+	vFalse := usersecrets.New().WithAutoRotateOnRead(false)
+	appFalse, err := laravel.New(laravel.Options{
+		Config:   config.FromEnv(envTrue),
+		Env:      envTrue,
+		Packages: []laravel.Package{vFalse},
+	})
+	if err != nil {
+		t.Fatalf("appFalse: %v", err)
+	}
+	t.Cleanup(func() { _ = appFalse.Close() })
+	_ = vFalse.Store().UpsertRecord(ctx, usersecrets.SecretRecord{
+		UserID: "u1", Kind: "k1", Ciphertext: oldSealed, Last4: "1234",
+	})
+	if _, ok, err := vFalse.Get(ctx, "u1", "k1"); err != nil || !ok {
+		t.Fatalf("vFalse.Get: %v", err)
+	}
+	recF, _, _ := vFalse.Store().GetRecord(ctx, "u1", "k1")
+	if recF.Ciphertext != oldSealed {
+		t.Fatalf("WithAutoRotateOnRead(false) was overridden by env during Register")
+	}
+
+	// 3. Stored-record decrypt failure renders HTTP 500 via Laravel, while invalid input renders HTTP 422.
+	var wrongKey [usersecrets.KeyBytes]byte
+	for i := range wrongKey {
+		wrongKey[i] = 0x77
+	}
+	unreadable, _ := usersecrets.NewSecretBox(wrongKey).Encrypt("sk-unreadable")
+
+	vHTTP := usersecrets.New()
+	appHTTP, err := laravel.New(laravel.Options{
+		Config:   config.FromEnv(envUnset),
+		Env:      envUnset,
+		Packages: []laravel.Package{vHTTP},
+		Routes: laravel.Routes{
+			API: func(route *routing.Router, _ *config.Config) {
+				route.Get("/bad-input", func(r *web.Request) *web.Response {
+					_, _, err := usersecrets.From(r).Get(r, "", "k1")
+					if err != nil {
+						return web.Fail(err)
+					}
+					return web.JSON(map[string]bool{"ok": true})
+				})
+				route.Get("/corrupt-record", func(r *web.Request) *web.Response {
+					_, _, err := usersecrets.From(r).Get(r, "u_corrupt", "k_corrupt")
+					if err != nil {
+						return web.Fail(err)
+					}
+					return web.JSON(map[string]bool{"ok": true})
+				})
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("appHTTP: %v", err)
+	}
+	t.Cleanup(func() { _ = appHTTP.Close() })
+	_ = vHTTP.Store().UpsertRecord(ctx, usersecrets.SecretRecord{
+		UserID: "u_corrupt", Kind: "k_corrupt", Ciphertext: unreadable, Last4: "able",
+	})
+
+	// Verify underlying sentinel error is preserved via Unwrap while StatusCode is 500.
+	_, _, directErr := vHTTP.Get(ctx, "u_corrupt", "k_corrupt")
+	if !errors.Is(directErr, usersecrets.ErrAuthentication) {
+		t.Fatalf("directErr = %v, want ErrAuthentication via Unwrap", directErr)
+	}
+	var storedErr *usersecrets.StoredRecordError
+	if !errors.As(directErr, &storedErr) || storedErr.StatusCode() != http.StatusInternalServerError {
+		t.Fatalf("expected *StoredRecordError with 500, got %v", directErr)
+	}
+
+	req422 := httptest.NewRequest(http.MethodGet, "/api/bad-input", nil)
+	req422.Header.Set("Accept", "application/json")
+	rec422 := httptest.NewRecorder()
+	appHTTP.ServeHTTP(rec422, req422)
+	if rec422.Code != http.StatusUnprocessableEntity {
+		t.Fatalf("GET /api/bad-input status = %d, want 422; body=%s", rec422.Code, rec422.Body.String())
+	}
+
+	req500 := httptest.NewRequest(http.MethodGet, "/api/corrupt-record", nil)
+	req500.Header.Set("Accept", "application/json")
+	rec500 := httptest.NewRecorder()
+	appHTTP.ServeHTTP(rec500, req500)
+	if rec500.Code != http.StatusInternalServerError {
+		t.Fatalf("GET /api/corrupt-record status = %d, want 500; body=%s", rec500.Code, rec500.Body.String())
+	}
+	_ = primaryKey
+}
+
+func TestAstraRegressionZeroValueStoreUTF8AndSummaryOrdering(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+
+	// 1. Zero-value MemoryStore works safely under concurrent first writes.
+	var zeroStore usersecrets.MemoryStore
+	var wg sync.WaitGroup
+	for i := range 16 {
+		wg.Add(1)
+		go func(n int) {
+			defer wg.Done()
+			err := zeroStore.UpsertRecord(ctx, usersecrets.SecretRecord{
+				UserID: "u_zero", Kind: fmt.Sprintf("k_%d", n), Ciphertext: "v1.a.b.c", Last4: "0000",
+			})
+			if err != nil {
+				t.Errorf("zeroStore UpsertRecord: %v", err)
+			}
+		}(i)
+	}
+	wg.Wait()
+	if _, ok, err := zeroStore.GetRecord(ctx, "u_zero", "k_0"); err != nil || !ok {
+		t.Fatalf("zeroStore GetRecord = (%v, %v)", ok, err)
+	}
+	if deleted, err := zeroStore.DeleteRecord(ctx, "u_zero", "k_0"); err != nil || !deleted {
+		t.Fatalf("zeroStore DeleteRecord = (%v, %v)", deleted, err)
+	}
+
+	// 2. UTF-8 validation on userID and kind.
+	primaryKey, _ := usersecrets.DecodeConfiguredKey(testHexKeyPrimary)
+	box := usersecrets.NewSecretBox(primaryKey)
+	v := usersecrets.NewVault(box, nil)
+
+	badUTF8 := string([]byte{0xff, 0xfe, 'a'})
+	if _, err := v.Upsert(ctx, badUTF8, "k1", "sk-1234"); !errors.Is(err, usersecrets.ErrInvalidInput) {
+		t.Fatalf("Upsert invalid UTF-8 userID err = %v, want ErrInvalidInput", err)
+	}
+	if _, err := v.Upsert(ctx, "u1", badUTF8, "sk-1234"); !errors.Is(err, usersecrets.ErrInvalidInput) {
+		t.Fatalf("Upsert invalid UTF-8 kind err = %v, want ErrInvalidInput", err)
+	}
+	// Valid multibyte UTF-8 at exact 128-byte boundary succeeds and survives JSON round-trip.
+	kind128 := strings.Repeat("é", 64) // 128 bytes
+	sum, err := v.Upsert(ctx, "user_日本", kind128, "sk-utf8-9999")
+	if err != nil {
+		t.Fatalf("Upsert valid multibyte 128B: %v", err)
+	}
+	rawJSON, err := json.Marshal(sum)
+	if err != nil {
+		t.Fatalf("json.Marshal: %v", err)
+	}
+	var decodedSum usersecrets.SecretSummary
+	if err := json.Unmarshal(rawJSON, &decodedSum); err != nil {
+		t.Fatalf("json.Unmarshal: %v", err)
+	}
+	if decodedSum.Kind != kind128 {
+		t.Fatalf("JSON round-trip kind mismatch")
+	}
+
+	// 3. Vault.ListSummaries enforces ascending order even for unsorted custom Store without mutating store slice.
+	backing := []usersecrets.SecretSummary{
+		{Kind: "z_kind", Last4: "1111"},
+		{Kind: "a_kind", Last4: "2222"},
+		{Kind: "m_kind", Last4: "3333"},
+	}
+	customStore := &unsortedSummariesStore{
+		MemoryStore: usersecrets.NewMemoryStore(),
+		raw:         backing,
+	}
+	vCustom := usersecrets.NewVault(box, customStore)
+	ordered, err := vCustom.ListSummaries(ctx, "u1", "")
+	if err != nil {
+		t.Fatalf("ListSummaries: %v", err)
+	}
+	if len(ordered) != 3 || ordered[0].Kind != "a_kind" || ordered[1].Kind != "m_kind" || ordered[2].Kind != "z_kind" {
+		t.Fatalf("ListSummaries not sorted ascending: %+v", ordered)
+	}
+	if backing[0].Kind != "z_kind" {
+		t.Fatalf("Vault.ListSummaries mutated store-owned slice")
+	}
+}

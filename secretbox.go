@@ -105,6 +105,34 @@ func (e *Error) StatusCode() int {
 	}
 }
 
+// StoredRecordError wraps an error encountered while reading or decrypting a
+// persisted secret record. It reports HTTP 500 so HTTP error renderers treat
+// corrupted storage or incompatible server key configuration as an internal
+// server failure rather than a 422 client input error, while preserving the
+// underlying cause for errors.Is and errors.As.
+type StoredRecordError struct {
+	Err error
+}
+
+func (e *StoredRecordError) Error() string {
+	if e != nil && e.Err != nil {
+		return "failed to read stored user secret: " + e.Err.Error()
+	}
+	return "failed to read stored user secret"
+}
+
+func (e *StoredRecordError) Unwrap() error {
+	if e == nil {
+		return nil
+	}
+	return e.Err
+}
+
+// StatusCode returns http.StatusInternalServerError (500).
+func (e *StoredRecordError) StatusCode() int {
+	return http.StatusInternalServerError
+}
+
 func configErr(format string, args ...any) error {
 	return &Error{Kind: ErrKindConfig, Message: "secret-box configuration error: " + fmt.Sprintf(format, args...)}
 }
